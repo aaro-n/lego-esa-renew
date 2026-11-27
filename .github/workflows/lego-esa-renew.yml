@@ -162,8 +162,10 @@ jobs:
           REGION="${ALIYUN_REGION:-ap-southeast-1}"
           CertId=${{ env.NEW_CERT_ID }}     
           NAME="${NAME:-lego-ssl}"
-          CURRENT_DATE=$(date +"%Y%m%d")
-          NAME="$NAME-$CURRENT_DATE"
+          
+          # 从上一步生成的 ssl-certid 文件中反向解析提取当时上传的准确证书名称
+          NAME=$(jq -r '.Name' ssl-certid 2>/dev/null || grep '"Name"' ssl-certid | sed -E 's/.*"Name": "([^"]+)".*/\1/')
+          echo "正在绑定的云端证书名称为: $NAME"
 
           site_ids=$(echo "$SITE_ID" | grep -v '^#' | grep -v '^ ' | tr '\n' ',' | sed 's/,$//')
           IFS=',' read -r -a site_ids_array <<< "$site_ids"
@@ -171,36 +173,85 @@ jobs:
           echo "正在为以下站点绑定新证书: ${site_ids_array[@]}"
           for site_id in "${site_ids_array[@]}"; do
             echo "正在为站点 ID 执行绑定: $site_id"
-            aliyun esa SetCertificate --SiteId "$site_id" --Name "$NAME" --Type cas --CasId "$CertId" --Region "$REGION"
+            SET_RESPONSE=$(aliyun esa SetCertificate --SiteId "$site_id" --Name "$NAME" --Type cas --CasId "$CertId" --Region "$REGION")
+            echo "$SET_RESPONSE"
+
+            ESA_CERT_ID=$(echo "$SET_RESPONSE" | jq -r '.Id // empty')
+            if [ -z "$ESA_CERT_ID" ] || [ "$ESA_CERT_ID" == "null" ]; then
+              echo "::error:: 站点 $site_id 绑定新证书失败：SetCertificate 未返回证书 Id。"
+              exit 1
+            fi
+
+            # SetCertificate 是异步配置，必须用 GetCertificate 轮询确认新证书真正生效，
+            # 否则后续清理/删除旧证书可能在新证书尚未生效时就执行，造成服务中断。
+            EFFECTIVE="false"
+            for attempt in $(seq 1 20); do
+              GET_RESPONSE=$(aliyun esa GetCertificate --SiteId "$site_id" --Id "$ESA_CERT_ID" 2>&1) || true
+              GET_STATUS=$(echo "$GET_RESPONSE" | jq -r '.Status // empty' 2>/dev/null)
+              GET_CAS_ID=$(echo "$GET_RESPONSE" | jq -r '.Result.CasId // empty' 2>/dev/null)
+
+              if [ "$GET_STATUS" == "OK" ] && [ "$GET_CAS_ID" == "$CertId" ]; then
+                EFFECTIVE="true"
+                echo "✅ 站点 $site_id 新证书已生效 (ESA Id=${ESA_CERT_ID}, CasId=${GET_CAS_ID}, Status=${GET_STATUS})，第 ${attempt} 次校验。"
+                break
+              fi
+
+              echo "⏳ 站点 $site_id 生效校验中（第 ${attempt}/20 次，Status=${GET_STATUS:-未知}, CasId=${GET_CAS_ID:-未知}），15 秒后重试..."
+              sleep 15
+            done
+
+            if [ "$EFFECTIVE" != "true" ]; then
+              echo "::error:: 站点 $site_id 的新证书在预期时间内未生效（ESA Id=${ESA_CERT_ID}），已中止后续清理与旧证书删除，请到控制台确认。"
+              exit 1
+            fi
           done
 
-      # 10. 清理旧的 ESA 绑定历史 (保持站点证书历史清洁)
+      # 10. 清理旧的 ESA 绑定历史 (安全过滤版：白名单强锁新证书，只对老证书开刀)
       - name: 清理旧的 ESA 绑定历史
-        if: env.changed == 'true'
+        if: env.changed == 'true' && env.NEW_CERT_ID != ''
         env:
           SITE_ID: ${{ secrets.SITE_ID }}
+          NEW_CERT_ID: ${{ env.NEW_CERT_ID }}
         run: |
           sudo apt-get install -y jq
           site_ids=$(echo "$SITE_ID" | grep -v '^#' | grep -v '^ ' | tr '\n' ',' | sed 's/,$//')
           IFS=',' read -r -a site_ids_array <<< "$site_ids"
 
-          for site_id in "${site_ids_array[@]}"; do
-            echo "正在检查站点 ID 的旧证书列表: $site_id"
-            while true; do
-                response=$(aliyun esa ListCertificates --SiteId "$site_id" --PageSize 1 --PageNumber 1)
-                total_count=$(echo "$response" | jq '.TotalCount')
+          echo "==== 开始清理旧绑定，当前安全保护的新 CAS 证书 ID 为: $NEW_CERT_ID ===="
 
-                # 如果 ESA 绑定的证书历史总数大于 2，清理最早的绑定
-                if [ "$total_count" -gt 2 ]; then
-                  cert_id=$(echo "$response" | jq -r '.Result[0].Id')
-                  echo "找到旧的 ESA 证书绑定记录 ID: $cert_id，执行解绑删除。"
-                  aliyun esa DeleteCertificate --SiteId "$site_id" --Id "$cert_id"
-                else
-                  echo "该站点内绑定的证书数量小于或等于 2，无需继续清理."
+          for site_id in "${site_ids_array[@]}"; do
+            echo "--------------------------------------------------"
+            echo "正在检查站点 ID: $site_id"
+
+            while true; do
+                # 获取该站点下所有绑定的证书历史
+                response=$(aliyun esa ListCertificates --SiteId "$site_id" --PageSize 50 --PageNumber 1)
+                total_count=$(echo "$response" | jq '.TotalCount')
+                echo "当前站点绑定的证书总数为: $total_count"
+
+                # 数量小于或等于 2 属于正常轮替留存范围，直接安全退出
+                if [ "$total_count" -le 2 ]; then
+                  echo "证书数量 ($total_count) 小于或等于 2，无需继续清理。"
                   break
                 fi
+
+                # 【核心防御点】排除掉新证书 ID，精准定位返回列表中最底部（也就是最久远、最老的）那一个旧记录
+                old_esa_cert_id=$(echo "$response" | jq -r --arg NEW_ID "$NEW_CERT_ID" '.Result | map(select(.CasId != $NEW_ID)) | .[-1].Id')
+
+                # 安全校验：若没捞到能删的旧数据，说明全是受保护的新证书，立即退出循环
+                if [ -z "$old_esa_cert_id" ] || [ "$old_esa_cert_id" == "null" ]; then
+                  echo "::warning:: 未找到可供安全删除的旧证书历史记录，停止清理。"
+                  break
+                fi
+
+                echo "正在安全解绑并删除最久远的旧 ESA 证书记录 ID: $old_esa_cert_id"
+                aliyun esa DeleteCertificate --SiteId "$site_id" --Id "$old_esa_cert_id"
+                
+                sleep 2
             done
           done
+          echo "--------------------------------------------------"
+          echo "==== 所有站点的旧证书历史记录清理完毕 ===="
 
       # 11. 安全删除云端控制台旧数字证书 (在新证书全量生效后执行)
       - name: 安全删除控制台旧数字证书
